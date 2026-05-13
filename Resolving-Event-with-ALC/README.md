@@ -61,6 +61,103 @@ The version of the SDK should be `6.0.100` or newer.
 Once the 3 modules are generated under `.\bin`,
 go ahead to [scenario-demos](./scenario-demos/) to review the behaviors of `SampleModule` for those five scenarios.
 
+## Architecture diagrams
+
+The diagrams below illustrate how `SampleModule` isolates its `SharedDependency.dll v1.0.0` from the conflicting versions loaded by `ConflictWithHigherDeps` (1.5.0) and `ConflictWithLowerDeps` (0.7.0).
+
+### Component overview
+
+```mermaid
+flowchart LR
+    subgraph PS["PowerShell session"]
+        direction TB
+        subgraph DEF["Default AssemblyLoadContext"]
+            direction TB
+            GC["Greeting.Commands.dll<br/>(nested module, Get-Greeting)"]
+            LD["LocalDependency.dll"]
+            HC["ConflictWithHigherDeps.dll"]
+            LC["ConflictWithLowerDeps.dll"]
+            SDX["SharedDependency.dll<br/>v0.7.0 or v1.5.0<br/>(loaded by conflict modules)"]
+        end
+        subgraph ALC["MyAlc (custom AssemblyLoadContext)"]
+            direction TB
+            SD10["SharedDependency.dll v1.0.0<br/>from ./Dependencies"]
+        end
+        HND(["Resolving event handler<br/>matches v1.0.0.0 only"])
+    end
+
+    GC -- "OnImport()<br/>+= ResolvingHandler" --> HND
+    GC -- "needs SharedDependency 1.0.0" --> HND
+    LD  -- "needs SharedDependency 1.0.0" --> HND
+    HND -- "MyAlc.LoadFromAssemblyName" --> SD10
+    HC  --> SDX
+    LC  --> SDX
+```
+
+### Module on disk
+
+```mermaid
+flowchart TB
+    PSD["SampleModule.psd1<br/>NestedModules = Greeting.Commands.dll"]
+    GC2["Greeting.Commands.dll<br/>(MyCommand, MyAlc, Init)"]
+    LD2["LocalDependency.dll"]
+    DEPS[/"Dependencies/"/]
+    SD2["SharedDependency.dll v1.0.0"]
+
+    PSD --> GC2
+    PSD --> LD2
+    PSD --> DEPS
+    DEPS --> SD2
+```
+
+### Resolution flow: `Get-Greeting -UseSharedDependency`
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User
+    participant PS as PowerShell
+    participant Default as Default ALC
+    participant Handler as Resolving handler
+    participant MyAlc as MyAlc (custom ALC)
+    participant Disk as ./Dependencies
+
+    Note over PS,Default: Import-Module SampleModule
+    PS->>Default: Load Greeting.Commands.dll
+    Default->>Handler: Init.OnImport registers handler
+    User->>PS: Get-Greeting -UseSharedDependency
+    PS->>Default: Resolve SharedDependency, Version=1.0.0.0
+    Default-->>Default: Not present in Default ALC
+    Default->>Handler: Resolving event fires
+    Handler->>Handler: name == "SharedDependency 1.0.0.0"?
+    Handler->>MyAlc: s_myAlc.LoadFromAssemblyName(name)
+    MyAlc->>Disk: LoadFromAssemblyPath(SharedDependency.dll)
+    Disk-->>MyAlc: assembly bytes
+    MyAlc-->>Handler: Assembly (singleton, cached)
+    Handler-->>Default: Assembly
+    Default-->>PS: Type resolved
+    PS-->>User: greeting string
+```
+
+### Scenario outcomes
+
+How `SampleModule` behaves alongside the two conflict modules (see [`scenario-demos/`](./scenario-demos/)):
+
+```mermaid
+flowchart TB
+    classDef ok  fill:#d4f5d4,stroke:#2a7,color:#000
+    classDef bad fill:#fdd,stroke:#a33,color:#000
+
+    S1["1. SampleModule only<br/>v1.0.0 served by MyAlc"]:::ok
+    S2["2. HigherConflict → SampleModule<br/>v1.5.0 already in Default ALC,<br/>handler never fires"]:::bad
+    S3["3. LowerConflict → SampleModule<br/>v0.7.0 in Default ALC,<br/>v1.0.0 still served by MyAlc"]:::ok
+    S4["4. SampleModule → HigherConflict<br/>SampleModule keeps v1.0.0 via MyAlc;<br/>HigherConflict loads v1.5.0 into Default ALC"]:::ok
+    S5["5. SampleModule → LowerConflict<br/>both versions coexist in different ALCs"]:::ok
+
+    note1>"Limitation #1: a higher version<br/>already loaded in the Default ALC wins,<br/>because the Resolving event is not raised."]
+    S2 -.-> note1
+```
+
 ## Limitations
 
 Comparing to technique adopted by the Bicep module, there are 2 limitations with this solution:
